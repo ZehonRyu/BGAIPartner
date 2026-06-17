@@ -41,6 +41,9 @@ rulebooks/
 # 生成的CSV清单
 bgg_top_list.csv
 
+# 子仓库的.git目录（避免嵌套仓库冲突）
+bgg_scraper/.git/
+
 # macOS
 .DS_Store
 
