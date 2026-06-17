@@ -1,13 +1,12 @@
 """
-模块一：BGG Top100桌游清单生成
-支持两种方案：
-1. 官方CSV数据Dump（优先）
-2. 网页爬取（备选）
+模块一：BoardGameCapital 桌游清单生成
+从 https://www.boardgamecapital.com/board-game-rules.htm 提取所有桌游名称
 """
 import csv
 import re
 import time
 import os
+import random
 from typing import List, Dict, Optional
 from urllib.parse import urljoin
 
@@ -17,223 +16,128 @@ from bs4 import BeautifulSoup
 import config
 from utils import log, http_session, sanitize_filename, ensure_dir
 
+consecutive_failures = 0
 
-def fetch_page(url: str, params: dict = None) -> Optional[BeautifulSoup]:
-    """
-    发起HTTP请求并返回BeautifulSoup对象
-    包含重试机制与异常处理
-    """
+
+def random_delay():
+    """随机等待时间"""
+    delay = random.uniform(config.REQUEST_DELAY_MIN, config.REQUEST_DELAY_MAX)
+    time.sleep(delay)
+
+
+def exponential_backoff(retry_count: int):
+    """指数退避"""
+    wait_time = (retry_count ** 2) * config.RETRY_BACKOFF
+    jitter = random.uniform(0, wait_time * 0.2)
+    wait_time += jitter
+    log.info(f"等待 {wait_time:.1f} 秒后重试...")
+    time.sleep(wait_time)
+
+
+def fetch_page(url: str) -> Optional[BeautifulSoup]:
+    """发起HTTP请求并返回BeautifulSoup对象"""
+    global consecutive_failures
+
+    if consecutive_failures >= config.CONSECUTIVE_FAILURES_FOR_LONG_PAUSE:
+        log.warning(f"连续失败 {consecutive_failures} 次，触发长暂停 {config.LONG_PAUSE_AFTER_FAILURE} 秒")
+        time.sleep(config.LONG_PAUSE_AFTER_FAILURE)
+        consecutive_failures = 0
+
     session = http_session()
     retries = 0
-    last_exception = None
 
     while retries < config.MAX_RETRIES:
         try:
             response = session.get(
                 url,
-                params=params,
                 headers=config.build_headers(),
                 proxies=config.PROXIES,
                 timeout=(config.REQUEST_CONNECT_TIMEOUT, config.REQUEST_TIMEOUT)
             )
             response.raise_for_status()
+            consecutive_failures = 0
             return BeautifulSoup(response.text, "lxml")
 
         except requests.exceptions.HTTPError as e:
             status = e.response.status_code if e.response else "unknown"
-            log.warning(f"HTTP错误 [{status}]: {url}，尝试重试 ({retries + 1}/{config.MAX_RETRIES})")
-            last_exception = e
+            log.warning(f"HTTP错误 [{status}]: {url}，重试 ({retries + 1}/{config.MAX_RETRIES})")
+            consecutive_failures += 1
 
         except requests.exceptions.RequestException as e:
-            log.warning(f"请求异常: {url}，原因: {e}，尝试重试 ({retries + 1}/{config.MAX_RETRIES})")
-            last_exception = e
+            log.warning(f"请求异常: {url}，原因: {e}，重试 ({retries + 1}/{config.MAX_RETRIES})")
+            consecutive_failures += 1
 
         retries += 1
         if retries < config.MAX_RETRIES:
-            wait_time = retries * config.RETRY_BACKOFF
-            log.info(f"等待 {wait_time} 秒后重试...")
-            time.sleep(wait_time)
+            exponential_backoff(retries)
+            random_delay()
 
-    log.error(f"请求失败，已达最大重试次数: {url}，最后异常: {last_exception}")
+    log.error(f"请求失败，已达最大重试次数: {url}")
     return None
 
 
-def parse_rank_page(soup: BeautifulSoup) -> List[Dict]:
+def extract_game_list(soup: BeautifulSoup) -> List[Dict]:
     """
-    解析BGG排行榜页面，提取桌游信息
+    从页面中提取所有桌游名称和对应的slug
+    链接格式: https://www.boardgamecapital.com/{slug}-rules.htm
+    链接文本: 桌游名称
     """
     games = []
     if not soup:
         return games
 
     try:
-        # 定位排名表格主体
-        collection_table = soup.find("div", id="collection")
-        if not collection_table:
-            log.error("页面中未找到排名表格 (#collection)")
-            return games
+        links = soup.find_all("a", href=True)
+        log.info(f"页面共找到 {len(links)} 个链接")
 
-        rows = collection_table.find_all("tr", attrs={"id": True})
-        log.info(f"解析到 {len(rows)} 行数据")
+        seen_slugs = set()
+        for link in links:
+            href = link.get("href", "")
+            text = link.get_text(strip=True)
 
-        for row in rows:
-            try:
-                cells = row.find_all("td")
-                if len(cells) < 6:
-                    continue
-
-                # 排名列 (第1列)
-                rank_cell = cells[0]
-                rank_text = rank_cell.get_text(strip=True)
-                if not rank_text.isdigit():
-                    continue
-                rank = int(rank_text)
-
-                # 标题列 (第2列) — 包含缩略图、名称、年份和详情链接
-                title_cell = cells[1]
-                title_link = title_cell.find("a", class_="primary")
-                if not title_link:
-                    continue
-
-                game_name = title_link.get_text(strip=True)
-                href = title_link.get("href", "")
-
-                # 从链接中提取游戏ID，格式: /boardgame/{id}/{slug}
-                match = re.match(config.BGG_GAME_URL_PATTERN, href)
-                if not match:
-                    continue
-                game_id = match.group(1)
-
-                # 提取年份 (括号中的数字)
-                year_span = title_cell.find("span", class_="smallerfont")
-                year = ""
-                if year_span:
-                    year_text = year_span.get_text(strip=True)
-                    year_match = re.search(r"\((\d{4})\)", year_text)
-                    if year_match:
-                        year = year_match.group(1)
-
-                # Geek Rating (第3列)
-                geek_rating = cells[2].get_text(strip=True)
-
-                # Avg Rating (第4列)
-                avg_rating = cells[3].get_text(strip=True)
-
-                # Num Voters (第5列)
-                num_voters = cells[4].get_text(strip=True).replace(",", "")
-
-                games.append({
-                    "game_id": game_id,
-                    "game_name": game_name,
-                    "year": year,
-                    "rank": rank,
-                    "geek_rating": geek_rating,
-                    "avg_rating": avg_rating,
-                    "num_voters": num_voters
-                })
-
-            except Exception as e:
-                log.warning(f"解析单行数据异常: {e}")
+            # 匹配规则书页面链接
+            if not href.endswith("-rules.htm"):
                 continue
 
-    except Exception as e:
-        log.error(f"解析页面异常: {e}")
+            # 提取slug（文件名去掉-rules.htm后缀）
+            match = re.search(r"/([^/]+)-rules\.htm$", href)
+            if not match:
+                continue
 
-    return games
+            slug = match.group(1)
+            if slug in seen_slugs:
+                continue
 
+            # 过滤掉分类页面
+            if slug in ["board-game", "party-game", "dice-card-game", "childrens-game"]:
+                continue
 
-def scrape_top_list(target_n: int = config.TOP_N) -> List[Dict]:
-    """
-    通过网页爬取BGG排行榜前N名
-    BGG每页显示100条，默认只需请求1页
-    """
-    all_games = []
-    page = 1
+            # 链接文本就是桌游名称
+            game_name = text if text else slug.replace("-", " ").title()
 
-    while len(all_games) < target_n:
-        log.info(f"正在请求排行榜第 {page} 页...")
-        url = config.BGG_BROWSE_URL
-        params = {"page": page}
+            seen_slugs.add(slug)
+            games.append({
+                "game_name": game_name,
+                "slug": slug,
+                "rules_url": f"https://www.boardgamecapital.com/{slug}-rules.htm",
+                "pdf_url": f"https://www.boardgamecapital.com/game_rules/{slug}.pdf"
+            })
 
-        soup = fetch_page(url, params)
-        if not soup:
-            log.error(f"获取第 {page} 页失败，终止爬取")
-            break
-
-        games = parse_rank_page(soup)
-        if not games:
-            log.warning(f"第 {page} 页未解析到数据，终止爬取")
-            break
-
-        all_games.extend(games)
-        log.info(f"第 {page} 页解析完成，累计获取 {len(all_games)} 条")
-
-        if len(all_games) >= target_n:
-            break
-
-        page += 1
-        time.sleep(config.REQUEST_DELAY)
-
-    # 截取前N名并按排名排序
-    result = sorted(all_games, key=lambda x: x["rank"])[:target_n]
-    return result
-
-
-def read_official_csv(csv_path: str) -> List[Dict]:
-    """
-    读取BGG官方CSV数据Dump文件
-    筛选 type=boardgame 的桌游本体，按排名升序取前N名
-    """
-    games = []
-    if not os.path.exists(csv_path):
-        log.warning(f"官方CSV文件不存在: {csv_path}")
-        return games
-
-    try:
-        with open(csv_path, "r", encoding="utf-8") as f:
-            reader = csv.DictReader(f)
-            for row in reader:
-                # 筛选桌游本体
-                if row.get("type", "").strip().lower() != "boardgame":
-                    continue
-
-                # 只取有排名的记录
-                rank_str = row.get("rank", "").strip()
-                if not rank_str or not rank_str.isdigit():
-                    continue
-
-                rank = int(rank_str)
-                if rank > config.TOP_N:
-                    continue
-
-                games.append({
-                    "game_id": row.get("id", "").strip(),
-                    "game_name": row.get("name", "").strip(),
-                    "year": row.get("yearpublished", "").strip(),
-                    "rank": rank,
-                    "geek_rating": row.get("bayesaverage", "").strip(),
-                    "avg_rating": row.get("average", "").strip(),
-                    "num_voters": row.get("usersrated", "").strip()
-                })
-
-        games = sorted(games, key=lambda x: x["rank"])
-        log.info(f"从官方CSV读取到 {len(games)} 条记录")
+        log.info(f"提取到 {len(games)} 个桌游")
 
     except Exception as e:
-        log.error(f"读取官方CSV异常: {e}")
+        log.error(f"提取桌游列表异常: {e}")
 
     return games
 
 
 def save_to_csv(games: List[Dict], output_path: str = config.OUTPUT_CSV_PATH):
-    """
-    将游戏列表保存为CSV文件，使用utf-8-sig编码兼容Excel
-    """
+    """将桌游列表保存为CSV文件"""
     if not games:
         log.warning("没有数据需要保存")
         return
 
-    fieldnames = ["game_id", "game_name", "year", "rank", "geek_rating", "avg_rating", "num_voters"]
+    fieldnames = ["game_name", "slug", "rules_url", "pdf_url"]
 
     try:
         with open(output_path, "w", newline="", encoding="utf-8-sig") as f:
@@ -248,26 +152,20 @@ def save_to_csv(games: List[Dict], output_path: str = config.OUTPUT_CSV_PATH):
 
 
 def main():
-    """
-    主入口：优先读取官方CSV，否则爬取网页
-    """
+    """主入口：爬取BoardGameCapital桌游列表"""
     log.info("=" * 50)
-    log.info("开始生成BGG Top桌游清单")
+    log.info("开始爬取 BoardGameCapital 桌游清单")
     log.info("=" * 50)
 
-    # 方案一：尝试读取官方CSV
-    official_csv_path = os.path.join(os.path.dirname(__file__), "bg_ranks.csv")
-    games = read_official_csv(official_csv_path)
+    soup = fetch_page(config.BGC_RULES_LIST_URL)
+    if not soup:
+        log.error("无法获取页面，程序退出")
+        return
 
-    if games:
-        log.info(f"成功从官方CSV加载 {len(games)} 条记录")
-    else:
-        # 方案二：网页爬取
-        log.info("官方CSV不可用，切换到网页爬取方案...")
-        games = scrape_top_list()
+    games = extract_game_list(soup)
 
     if not games:
-        log.error("未能获取任何数据，程序退出")
+        log.error("未提取到任何桌游数据，程序退出")
         return
 
     save_to_csv(games)

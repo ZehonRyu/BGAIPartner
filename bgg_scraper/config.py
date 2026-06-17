@@ -1,5 +1,5 @@
 """
-BGG爬虫业务参数配置
+BoardGameCapital 爬虫业务参数配置
 所有业务参数集中管理，代码中禁止写死数值
 """
 import os
@@ -9,8 +9,8 @@ from dotenv import load_dotenv
 load_dotenv()
 
 # === 请求头配置（从.env读取）===
-USER_AGENT = os.getenv("USER_AGENT", "")
-REFERER = os.getenv("REFERER", "https://boardgamegeek.com/")
+USER_AGENT = os.getenv("USER_AGENT", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+REFERER = os.getenv("REFERER", "https://www.boardgamecapital.com/")
 
 # 代理配置
 PROXY_HTTP = os.getenv("PROXY_HTTP", "")
@@ -22,7 +22,7 @@ if PROXY_HTTPS:
     PROXIES["https"] = PROXY_HTTPS
 
 # 鉴权Token
-BGG_AUTH_TOKEN = os.getenv("BGG_AUTH_TOKEN", "")
+BGC_AUTH_TOKEN = os.getenv("BGC_AUTH_TOKEN", "")
 
 # 请求超时
 REQUEST_TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", 30))
@@ -30,43 +30,46 @@ REQUEST_CONNECT_TIMEOUT = int(os.getenv("REQUEST_CONNECT_TIMEOUT", 10))
 
 # === 业务参数 ===
 
-# 排行榜爬取数量
-TOP_N = 100
+# 请求间隔（秒）
+REQUEST_DELAY = 2
 
-# 请求间隔（秒），必须≥3秒避免触发反爬
-REQUEST_DELAY = 3
+# 请求间隔随机范围（秒）
+REQUEST_DELAY_MIN = 1
+REQUEST_DELAY_MAX = 3
 
 # 请求重试次数
 MAX_RETRIES = 3
 
-# 重试等待基数（秒），实际等待时间为 retry_count * RETRY_BACKOFF
-RETRY_BACKOFF = 5
+# 重试等待基数（秒）
+RETRY_BACKOFF = 3
 
-# BGG排行榜URL模板
-BGG_BROWSE_URL = "https://boardgamegeek.com/browse/boardgame"
+# 请求失败后长暂停时间（秒）
+LONG_PAUSE_AFTER_FAILURE = 30
 
-# BGG游戏详情页URL模板（用于提取ID）
-BGG_GAME_URL_PATTERN = r"^/boardgame/(\d+)"
+# 连续失败多少次后触发长暂停
+CONSECUTIVE_FAILURES_FOR_LONG_PAUSE = 5
 
-# BGG游戏文件页URL模板
-BGG_FILES_URL_TEMPLATE = "https://boardgamegeek.com/boardgame/{game_id}/files"
+# === BoardGameCapital 网站配置 ===
+
+# 主页面URL（包含所有桌游名称列表）
+BGC_RULES_LIST_URL = "https://www.boardgamecapital.com/board-game-rules.htm"
+
+# 规则书列表页URL模板（{game_name} 需要替换为桌游名称的slug）
+BGC_RULES_PAGE_URL_TEMPLATE = "https://www.boardgamecapital.com/{slug}-rules.htm"
+
+# 规则书PDF下载URL模板
+BGC_PDF_URL_TEMPLATE = "https://www.boardgamecapital.com/game_rules/{slug}.pdf"
 
 # 输出文件路径
-OUTPUT_CSV_PATH = "bgg_top_list.csv"
+OUTPUT_CSV_PATH = "bgc_top_list.csv"
 
 # 规则书保存根目录
 RULEBOOKS_ROOT = "rulebooks"
 
-# 规则书关键词过滤（文件名匹配）
-RULEBOOK_KEYWORDS = ["rulebook", "rules", "manual", "rule"]
+# 下载数量限制（0表示下载全部，>0表示仅下载前N个用于测试）
+DOWNLOAD_LIMIT = 0
 
-# 规则书文件格式白名单
-RULEBOOK_EXTENSIONS = [".pdf"]
-
-# 是否下载所有匹配的规则书（True: 下载全部匹配文件；False: 仅下载第一个）
-DOWNLOAD_ALL_MATCHES = False
-
-# 请求头字典（运行时构建）
+# 请求头字典
 def build_headers():
     """构建标准请求头"""
     headers = {
@@ -78,6 +81,6 @@ def build_headers():
         "DNT": "1",
         "Connection": "keep-alive",
     }
-    if BGG_AUTH_TOKEN:
-        headers["Authorization"] = f"Bearer {BGG_AUTH_TOKEN}"
+    if BGC_AUTH_TOKEN:
+        headers["Authorization"] = f"Bearer {BGC_AUTH_TOKEN}"
     return headers
